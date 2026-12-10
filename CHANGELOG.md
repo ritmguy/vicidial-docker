@@ -10,9 +10,33 @@ Deploys run from tags, never `main`.
 
 ### Added
 
+- **Experimental: two dialers on one host behind an edge SIP proxy** — `docker-compose.cluster.yaml`, used together with the base file. Both dialers sit on a private Docker network (`vici-net`, created once with `docker network create`) and publish nothing. An OpenSIPS 3.6 LTS proxy and an rtpengine media relay own the single public address, so carriers see one ordinary SIP peer on 5060. Inbound carrier calls are dispatched across the dialers with failover; each phone is routed to the dialer VICIdial assigned it, via the Path mechanism (RFC 3327); every dialog is record-routed, so in-dialog requests (ACK, BYE, re-INVITE) always reach the dialer that owns the call. The dialers talk to each other directly over VICIdial's inter-server IAX trunks. Both images are built from pinned Debian trixie packages (OpenSIPS from the project's own signed repository) on the same base as the VICIdial images. Both dialer services run one shared image, so they can't drift apart. Smoke-tested on loopback with a scripted SIP client:
+  - phone registration routed to the right dialer;
+  - dialer→phone calls via Path, and carrier→dialer and dialer→carrier calls, each held past 32 s with ACK and BYE routed back to the owning dialer from either end;
+  - RTP relayed both ways at 50 packets/s;
+  - failover when a dialer stops.
+
+  **Not yet proven against a live carrier.** The single-host default is unchanged.
+- `grant-proxy` in the `db` image creates the proxy's account: SELECT on `asterisk.phones` only, from loopback. Its password lives in `docker/proxy/proxy.env` (gitignored; template `proxy.env.example`).
+- `VICI_PROXY` and `VICI_LOCAL_NETS` on the dialer. Behind the proxy the dialer advertises no external address, treats only the Docker network as local, and gets two pjsip objects: a `vici-proxy-carrier` endpoint template that routes carriers via the proxy, and an endpoint that answers the proxy's health checks. Its entrypoint also creates a `PROXY_PHONE` conf template (Path support, no contact rewriting) for phones behind the proxy.
+- The dialer writes its own pjsip UDP transport on every start (`pjsip-docker.conf`). `VICI_EXT_IP` sets the address advertised to a carrier behind NAT, and `VICI_SIP_PORT` moves signalling off 5060. Asterisk's shipped `pjsip.conf` is commented out end to end, so previously nothing listened for SIP at all.
+
 ### Changed
 
+- The dialer's crontab is installed after the Asterisk build rather than before it, so editing the crontab no longer invalidates the build cache and recompiles Asterisk. The first rebuild after this change recompiles once.
+- `AST_conf_update.pl` is disabled in the crontab. Under ConfBridge, VICIdial's `AST_conf_update_screen.pl` keepalive (already enabled) replaces it, per VICIdial's ConfBridge documentation.
+
 ### Fixed
+
+- **The dialer could not actually run VICIdial's call handling.** The image shipped Asterisk's stock `manager.conf` (AMI disabled, with none of VICIdial's manager users) and stock `extensions.conf` (no VICIdial dialplan, no ConfBridge `9600XXX` extensions). The PJSIP phone wizard file was never loaded, and voicemail and music-on-hold had no includes. VICIdial's backend could therefore never originate, log in an agent or bridge a call. The INSTALL.md §7 checks passed regardless, because none of them exercise AMI or the dialplan. The image now installs VICIdial's own Asterisk 18 configuration samples, keeping the iax/sip files this repo ships, with AMI bound to loopback instead of the samples' `0.0.0.0`.
+- **A dialer could act as a different server.** `VARserver_ip` in `astguiclient.conf`, which VICIdial's scripts use to find their own `servers` row, was baked in at build time. It was only rewritten when the database row needed realigning. A node whose row already carried its address, such as any dialer registered by `register-node`, kept the build host's address. The entrypoint now always writes `VICI_HOST` there, and rejects a `VICI_HOST` that isn't a plain IPv4 address.
+- **PJSIP was unavailable in the admin UI.** VICIdial defaults `allowed_sip_stacks` to `SIP`, but this image builds chan_pjsip only. The dialer now changes exactly that default to `PJSIP` and leaves any deliberate choice alone.
+- **No VICIdial call could be routed: 70 dialer scripts died at compile time.** The Perl module `Asterisk::AGI` was never installed. Among the casualties were FastAGI (the call logger every hangup reports to) and every call-routing AGI: `agi-VDAD_ALL_outbound`, `agi-VDAD_ALL_inbound`, `agi-DID_route` and `agi-AGENT_route`. The modules for the every-minute inbound email parser and several optional features were missing too. All are now installed from Debian. Still unavailable: the FTPS/SFTP export variants, whose `Net::FTPSSL` and `Net::SFTP` aren't packaged, and `agi-VDADautoREMINDERxfer.agi`, which has a syntax error upstream at r4005.
+- **VICIdial's backend processes kept killing themselves.** VICIdial detects its running processes by parsing `ps -o "%p %a"`. Debian trixie's procps-ng 4 truncates that column to 27 characters, and nothing widens it, so every check concluded its process was dead. `AST_manager_send.pl`, which places all calls, exited within seconds. The installed scripts now use `ps -o pid,args`, which VICIdial's own code lists as an alternative.
+- **The FastAGI call logger never started.** It failed to bind `[::]:4577` inside the container's network namespace. It now binds `127.0.0.1:4577`, the address the dialplan uses, which also stops it listening on every interface under host networking.
+- **Every VICIdial script treated Asterisk 20 as Asterisk 1.4.** `servers.asterisk_version` stayed at the seed data's `1.4.21.2`, and `register-node` copied it. VICIdial selects AMI command syntax from that field, and `AST_conf_update_screen.pl`, which ConfBridge requires, refused to run ("Asterisk version too low"). The dialer now records the installed version on every start.
+- **Inbound calls from carriers that send E.164 DIDs were rejected 404.** Twilio and most others send DIDs with a leading `+`, which matched nothing in VICIdial's `trunkinbound` context. VICIdial's own `+` rule, shipped commented out in its sample, is now enabled, so DIDs are entered as the carrier sends them, e.g. `+15551230000`.
+- **Fresh builds failed with a 404 fetching Asterisk.** downloads.asterisk.org moves a release to `old-releases/` once a newer one ships. The pinned URL now points there. The SHA256 pin is unchanged, and the tarball there matches it.
 
 ## [0.4.0] - 2026-07-27
 

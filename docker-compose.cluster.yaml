@@ -1,0 +1,159 @@
+# Two dialers on one host, behind an edge SIP proxy.
+#
+#     docker network create --subnet 172.30.0.0/24 \
+#       -o com.docker.network.bridge.name=vici0 vici-net        # once per host
+#     docker compose -f docker-compose.yaml -f docker-compose.cluster.yaml up -d
+#
+# The fixed bridge name (vici0) is for the host firewall: dialers reach db,
+# opensips and rtpengine at the gateway address, which is INPUT traffic on the
+# host. With ufw (or any default-deny INPUT policy) that needs one rule:
+#     sudo ufw allow in on vici0
+#
+# Pass BOTH -f flags on every command that creates or recreates containers.
+#
+# Layout:
+#
+#   - db, web: unchanged, host networking. db additionally listens on the
+#     vici-net gateway (172.30.0.1) so the dialers can reach it.
+#   - dialer, dialer2: on the private vici-net bridge with fixed addresses. They
+#     publish NOTHING -- no SIP port, no RTP range. Each keeps all of Asterisk's
+#     default ports inside its own network namespace, so the two never collide.
+#     They talk to each other directly over IAX (VICIdial's generated
+#     inter-server trunks), and to everything else only through the proxy.
+#   - opensips: the single SIP ingress, on the public address. Carriers and
+#     phones only ever see it. It routes each call to the right dialer and
+#     record-routes every dialog, so in-dialog requests (ACK, BYE, re-INVITE)
+#     always come back through it to the dialer that owns the call.
+#   - rtpengine: the media relay that pairs with it, bridging RTP between the
+#     public address and vici-net.
+#
+# Why a proxy rather than a SIP port per dialer: several carriers only deliver to
+# 5060, and inbound calls have a single front door either way. With the proxy,
+# carriers see one ordinary SIP peer.
+#
+# vici-net is created outside Compose (external: true) on purpose. db, opensips
+# and rtpengine are host-networked and BIND the gateway address 172.30.0.1, which
+# only exists while the network does. A Compose-managed network is removed by
+# `down` and recreated only when a service that joins it starts -- so a later
+# `up -d db` on its own would crash-loop on a missing bind address. An external
+# network is created once and survives `down`.
+#
+# Requires Docker Compose >= 2.24.4 (the `!reset` tag), as for the no-dahdi file.
+
+services:
+  db:
+    # The bind list must include the vici-net gateway; loopback stays first for
+    # the local web role. No spaces around the comma (see docs/INSTALL.md).
+    command: --bind-address=${VICI_DB_BIND:-127.0.0.1,172.30.0.1}
+    # proxy.env carries the password for the proxy's read-only account, which
+    # `docker compose exec db grant-proxy` creates.
+    env_file:
+      - './docker/mysql/mysql.env'
+      - './docker/proxy/proxy.env'
+
+  dialer:
+    # One image for every dialer: `dialer` builds it, the others run it. Left to
+    # Compose's per-service naming, dialer2 would get an image of its own that
+    # `build dialer` never touches, and the two nodes would quietly drift apart.
+    image: vicidial-dialer:cluster
+    network_mode: !reset null
+    networks:
+      vici-net:
+        ipv4_address: ${VICI_DIALER1_IP:-172.30.0.11}
+    environment:
+      - VICI_HOST=${VICI_DIALER1_IP:-172.30.0.11}
+      - VICI_DB=${VICI_NET_GATEWAY:-172.30.0.1}
+      - VICI_PROXY=${VICI_NET_GATEWAY:-172.30.0.1}
+      - VICI_LOCAL_NETS=${VICI_NET_SUBNET:-172.30.0.0/24}
+      # The proxy owns the public address; the entrypoint refuses both at once.
+      - VICI_EXT_IP=
+      - VICI_SIP_PORT=5060
+      # The first dialer adopts the database's seed row, whose server_id is
+      # 'TESTast' unless renamed. Required once dialer2 is registered.
+      - VICI_SERVER_ID=${VICI_DIALER1_ID:-}
+
+  dialer2:
+    extends:
+      file: docker-compose.yaml
+      service: dialer
+    container_name: vicidial-dialer2
+    # Runs dialer's image rather than building its own (see dialer above). Build
+    # it first -- `up -d --build dialer` -- or this fails with "image not found"
+    # instead of trying to pull a name that exists only locally.
+    image: vicidial-dialer:cluster
+    build: !reset null
+    pull_policy: never
+    network_mode: !reset null
+    networks:
+      vici-net:
+        ipv4_address: ${VICI_DIALER2_IP:-172.30.0.12}
+    environment:
+      - VICI_HOST=${VICI_DIALER2_IP:-172.30.0.12}
+      - VICI_DB=${VICI_NET_GATEWAY:-172.30.0.1}
+      - VICI_PROXY=${VICI_NET_GATEWAY:-172.30.0.1}
+      - VICI_LOCAL_NETS=${VICI_NET_SUBNET:-172.30.0.0/24}
+      - VICI_EXT_IP=
+      - VICI_SIP_PORT=5060
+      # Register first (docker/dialer/register-node.sh), then start:
+      #   docker compose -f docker-compose.yaml -f docker-compose.cluster.yaml \
+      #     run --rm dialer2 register-node --server-id=dialer2
+      - VICI_SERVER_ID=${VICI_DIALER2_ID:-dialer2}
+    volumes:
+      # Its own recordings volume: same mount target as dialer's, so this
+      # replaces the inherited asterisk_spool entry rather than sharing it.
+      - asterisk_spool_2:/var/spool/asterisk
+
+  opensips:
+    container_name: vicidial-proxy
+    build:
+      context: './docker'
+      dockerfile: 'proxy/Dockerfile'
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      - './docker/proxy/proxy.env'
+    environment:
+      # The address carriers and phones send to. On a host whose public IP is on
+      # its own interface, that's all you set.
+      - PROXY_PUBLIC_IP=${VICI_PUBLIC_IP:?set VICI_PUBLIC_IP in .env to the address carriers and phones reach}
+      # Behind 1:1 NAT (GCE, AWS and most clouds) the public IP is NOT on any
+      # interface: set this to the interface's private address, and the proxy
+      # advertises VICI_PUBLIC_IP in its headers instead.
+      - PROXY_LISTEN_IP=${VICI_PROXY_LISTEN_IP:-}
+      - PROXY_SIP_PORT=${VICI_PROXY_SIP_PORT:-5060}
+      - PROXY_INTERNAL_IP=${VICI_NET_GATEWAY:-172.30.0.1}
+      - PROXY_INTERNAL_NET=${VICI_NET_SUBNET:-172.30.0.0/24}
+      - PROXY_DIALERS=${VICI_DIALER1_IP:-172.30.0.11} ${VICI_DIALER2_IP:-172.30.0.12}
+      # Source addresses (CIDRs, space-separated) whose INVITEs are carrier
+      # calls. For Twilio, the signalling ranges of the edge locations your
+      # trunk uses, from Twilio's published IP address list.
+      - PROXY_CARRIER_ADDRS=${VICI_CARRIER_ADDRS:?set VICI_CARRIER_ADDRS in .env to the carrier's signalling CIDRs}
+      # Value of the X-Vici-Trunk header the dialers' carrier identify matches.
+      - PROXY_CARRIER_TAG=${VICI_CARRIER_TAG:-carrier}
+      - PROXY_RTPENGINE=127.0.0.1:2223
+      - PROXY_DB_HOST=127.0.0.1
+      - PROXY_DB_NAME=asterisk
+
+  rtpengine:
+    container_name: vicidial-rtpengine
+    build:
+      context: './docker'
+      dockerfile: 'rtpengine/Dockerfile'
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - RTP_PUBLIC_IP=${VICI_PUBLIC_IP:?set VICI_PUBLIC_IP in .env}
+      - RTP_LISTEN_IP=${VICI_PROXY_LISTEN_IP:-}
+      - RTP_INTERNAL_IP=${VICI_NET_GATEWAY:-172.30.0.1}
+      # The only RTP range open to the internet. Firewall this, not the
+      # dialers' ranges (those exist only inside vici-net).
+      - RTP_PORT_MIN=${VICI_RTP_PORT_MIN:-20000}
+      - RTP_PORT_MAX=${VICI_RTP_PORT_MAX:-30000}
+      - RTP_CONTROL=127.0.0.1:2223
+
+networks:
+  vici-net:
+    external: true
+
+volumes:
+  asterisk_spool_2:

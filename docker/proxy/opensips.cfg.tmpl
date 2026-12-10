@@ -1,0 +1,343 @@
+#
+# Edge SIP proxy for two (or more) VICIdial dialers behind one public address.
+# Rendered by /entrypoint.sh on every start: each at-sign-delimited name is
+# replaced from the container environment (see docker-compose.cluster.yaml), and
+# the entrypoint refuses to start if any is left over. Edits to the rendered
+# /etc/opensips/opensips.cfg are lost on restart -- change this template.
+#
+# Who talks to whom:
+#
+#   carrier  --INVITE-->  proxy  --dispatcher-->  dialer      (tagged X-Vici-Trunk)
+#   dialer   --INVITE-->  proxy  ------------->   carrier     (dialer's outbound_proxy)
+#   phone    --REGISTER/INVITE--> proxy --> the dialer VICIdial assigned that phone
+#   dialer   --INVITE-->  proxy  ------------->   phone       (following the phone's Path)
+#
+# Every dialog is record-routed, so in-dialog requests (ACK, BYE, re-INVITE)
+# always pass back through here and reach the dialer that owns the call -- the
+# dialers' own Contact addresses are private and unreachable from outside.
+# rtpengine anchors all media: the dialers never exchange RTP with the internet.
+#
+
+####### Global parameters #########
+
+log_level=3
+xlog_level=3
+stderror_enabled=yes
+syslog_enabled=no
+udp_workers=4
+dns_try_ipv6=no
+
+# Public side, then the dialer network. "as" advertises the public address in
+# Via and Record-Route when it is not on the interface (1:1 NAT clouds).
+socket=udp:@LISTEN_IP@:@SIP_PORT@ @ADVERTISE@
+socket=udp:@INTERNAL_IP@:5060
+
+####### Modules ########
+
+mpath="/usr/lib/x86_64-linux-gnu/opensips/modules/"
+
+loadmodule "proto_udp.so"
+loadmodule "signaling.so"
+loadmodule "sl.so"
+
+loadmodule "tm.so"
+modparam("tm", "fr_timeout", 5)
+modparam("tm", "fr_inv_timeout", 60)
+
+loadmodule "rr.so"
+loadmodule "maxfwd.so"
+loadmodule "sipmsgops.so"
+
+loadmodule "mi_fifo.so"
+modparam("mi_fifo", "fifo_name", "/run/opensips/opensips_fifo")
+
+# Path (RFC 3327): a phone's REGISTER is stamped with a Path naming this proxy
+# plus the address the phone's NAT really maps to (received=). The dialer stores
+# it and puts it back as a Route on every request to that phone; use_received
+# makes this proxy send those requests to the received address.
+loadmodule "path.so"
+modparam("path", "use_received", 1)
+
+loadmodule "nathelper.so"
+
+loadmodule "rtpengine.so"
+modparam("rtpengine", "rtpengine_sock", "udp:@RTPENGINE@")
+
+# Local SQLite file, rebuilt by the entrypoint on every start: dispatcher's
+# dialer list and permissions' carrier address list.
+loadmodule "db_sqlite.so"
+
+loadmodule "permissions.so"
+modparam("permissions", "db_url", "sqlite:///var/lib/opensips/proxy.sqlite")
+
+loadmodule "dispatcher.so"
+modparam("dispatcher", "db_url", "sqlite:///var/lib/opensips/proxy.sqlite")
+modparam("dispatcher", "ds_ping_method", "OPTIONS")
+# Each dialer has a matching pjsip endpoint (vici-proxy-ping), so these probes
+# are answered 200 instead of being logged as unidentified requests.
+modparam("dispatcher", "ds_ping_from", "sip:vici-proxy-ping@@INTERNAL_IP@")
+modparam("dispatcher", "ds_ping_interval", 10)
+modparam("dispatcher", "ds_probing_threshold", 2)
+modparam("dispatcher", "ds_probing_mode", 1)
+
+# Read-only lookup of which dialer VICIdial assigned each phone to. Uses a
+# SELECT-only account on asterisk.phones (`docker compose exec db grant-proxy`).
+loadmodule "db_mysql.so"
+loadmodule "sqlops.so"
+modparam("sqlops", "db_url", "mysql://opensips:@DB_PASS@@@DB_HOST@/@DB_NAME@")
+
+####### Routing logic ########
+
+route {
+	if (!mf_process_maxfwd_header(10)) {
+		send_reply(483, "Too Many Hops");
+		exit;
+	}
+
+	# Only this proxy may claim a request came from the carrier: the dialers'
+	# carrier identify matches on this header, so it must never be forgeable.
+	remove_hf("X-Vici-Trunk");
+
+	if ($socket_in(ip) == "@INTERNAL_IP@")
+		$var(inside) = 1;
+	else
+		$var(inside) = 0;
+
+	if (has_totag()) {
+		route(WITHIN_DIALOG);
+		exit;
+	}
+
+	# An initial request from the internet never gets to steer us with its own
+	# Route headers -- honouring them would make this an open relay.
+	if ($var(inside) == 0 && is_present_hf("Route")) {
+		send_reply(403, "Preloaded Route not allowed");
+		exit;
+	}
+
+	if (is_method("CANCEL")) {
+		if (t_check_trans()) {
+			rtpengine_delete();
+			t_relay();
+		}
+		exit;
+	}
+
+	# absorb retransmissions
+	t_check_trans();
+
+	if ($var(inside) == 1) {
+		route(FROM_DIALER);
+		exit;
+	}
+
+	# keepalive pings addressed to the proxy itself
+	if (is_method("OPTIONS") && $rU == NULL) {
+		send_reply(200, "OK");
+		exit;
+	}
+
+	if (check_source_address(1)) {
+		route(FROM_CARRIER);
+		exit;
+	}
+
+	route(FROM_PHONE);
+	exit;
+}
+
+
+# A new request from a dialer: to the carrier (via the carrier's outbound_proxy)
+# or to a phone (via the phone's stored Path).
+route[FROM_DIALER] {
+	# Consume the Route the dialer preloaded. For a phone, path.so turns its
+	# received= parameter into the destination: the phone's real NAT address.
+	loose_route();
+
+	if ($du != NULL)
+		setflag("TO_PHONE");
+
+	if (is_method("INVITE|SUBSCRIBE"))
+		record_route();
+
+	if (is_method("INVITE")) {
+		route(RTP_OFFER);
+		t_on_reply("REPLY");
+	}
+
+	xlog("L_INFO", "[proxy] $rm from dialer $si to $ru (du=$du)\n");
+	$socket_out = "udp:@LISTEN_IP@:@SIP_PORT@";
+	if (!t_relay())
+		send_reply(500, "Relay failed");
+}
+
+
+# A new call from the carrier: tag it and hand it to a dialer. Which dialer it
+# lands on does not decide which agent takes it -- VICIdial routes inbound calls
+# to agents on any dialer over the inter-dialer IAX trunks.
+route[FROM_CARRIER] {
+	if (!is_method("INVITE")) {
+		send_reply(405, "Method Not Allowed");
+		exit;
+	}
+
+	if (!ds_select_dst(1, 4)) {
+		xlog("L_ERR", "[proxy] carrier call $ci: no dialer available\n");
+		send_reply(503, "No dialer available");
+		exit;
+	}
+
+	append_hf("X-Vici-Trunk: @CARRIER_TAG@\r\n");
+	record_route();
+	route(RTP_OFFER);
+
+	xlog("L_INFO", "[proxy] carrier INVITE $ru from $si -> $du\n");
+	t_on_failure("DIALER_FAILOVER");
+	t_on_reply("REPLY");
+	$socket_out = "udp:@INTERNAL_IP@:5060";
+	if (!t_relay()) {
+		rtpengine_delete();
+		send_reply(500, "Relay failed");
+	}
+}
+
+
+# Everything else from the internet must be a phone VICIdial knows about. A
+# phone belongs to exactly one dialer: the server_ip on its row in `phones`.
+route[FROM_PHONE] {
+	if (is_method("REGISTER"))
+		$var(ext) = $tU;
+	else
+		$var(ext) = $fU;
+
+	route(PHONE_DIALER);
+	if ($var(dialer) == "") {
+		send_reply(403, "Forbidden");
+		exit;
+	}
+
+	if (is_method("REGISTER")) {
+		if (!add_path_received()) {
+			send_reply(500, "Path failed");
+			exit;
+		}
+		# Asterisk refuses a Path from a UA that didn't declare support (420).
+		append_hf("Supported: path\r\n");
+	} else {
+		# The phone's Contact names an address behind its own NAT.
+		fix_nated_contact();
+		if (is_method("INVITE|SUBSCRIBE"))
+			record_route();
+		if (is_method("INVITE")) {
+			route(RTP_OFFER);
+			t_on_reply("REPLY");
+		}
+	}
+
+	xlog("L_INFO", "[proxy] $rm from phone $var(ext) at $si:$sp -> dialer $var(dialer)\n");
+	$du = "sip:" + $var(dialer) + ":5060";
+	$socket_out = "udp:@INTERNAL_IP@:5060";
+	if (!t_relay())
+		send_reply(500, "Relay failed");
+}
+
+
+# Sets $var(dialer) to the dialer VICIdial assigned extension $var(ext) to, or
+# to "" when there is no such active PJSIP phone.
+route[PHONE_DIALER] {
+	$var(dialer) = "";
+
+	# $var(ext) comes off the wire and goes into SQL: accept only what a
+	# VICIdial extension can contain.
+	if (!($var(ext) =~ "^[A-Za-z0-9_-]{1,40}$"))
+		return;
+
+	$avp(dialer) = NULL;
+	sql_query("SELECT server_ip FROM phones WHERE extension='$var(ext)' AND protocol='PJSIP' AND active='Y' LIMIT 1", "$avp(dialer)");
+	if ($avp(dialer) == NULL)
+		return;
+
+	# Only ever forward to one of our own dialers, whatever the table says.
+	if (!ds_is_in_list($avp(dialer), 5060, 1))
+		return;
+
+	$var(dialer) = $avp(dialer);
+}
+
+
+route[WITHIN_DIALOG] {
+	if (loose_route()) {
+		if (is_method("BYE")) {
+			rtpengine_delete();
+		} else if (is_method("INVITE|UPDATE")) {
+			route(RTP_OFFER);
+			t_on_reply("REPLY");
+		}
+
+		if ($var(inside) == 1) {
+			# Heading out: to a carrier, or else to a phone whose replies may
+			# refresh its Contact with an address behind its NAT.
+			if (!check_address(1, $rd, 0, "any"))
+				setflag("TO_PHONE");
+		} else if (!check_source_address(1)) {
+			fix_nated_contact();
+		}
+
+		t_relay();
+		exit;
+	}
+
+	if (is_method("ACK")) {
+		if (t_check_trans())
+			t_relay();
+		exit;
+	}
+
+	send_reply(404, "Not here");
+	exit;
+}
+
+
+# rtpengine bridges the two networks: offers from a dialer are rewritten for the
+# public side, offers from outside for the dialer network. in-iface / out-iface
+# are this module's names for rtpengine's interface pair -- the "direction="
+# spelling from rtpengine's own docs is NOT understood here and is silently
+# ignored, which puts both legs on the first interface: the public side is then
+# offered the private dialer-network address and gets no audio.
+route[RTP_OFFER] {
+	if (!has_body("application/sdp"))
+		return;
+
+	if ($var(inside) == 1)
+		rtpengine_offer("in-iface=internal out-iface=external replace-origin replace-session-connection ICE=remove");
+	else
+		rtpengine_offer("in-iface=external out-iface=internal replace-origin replace-session-connection ICE=remove");
+}
+
+
+onreply_route[REPLY] {
+	if (isflagset("TO_PHONE"))
+		fix_nated_contact();
+
+	if (has_body("application/sdp"))
+		rtpengine_answer("replace-origin replace-session-connection ICE=remove");
+}
+
+
+# A dialer that doesn't answer at all (408 -- the container is down or Asterisk
+# is hung) is marked for probing and the call retried on the next one. Any
+# other failure is a real answer from a live dialer and goes back to the carrier.
+failure_route[DIALER_FAILOVER] {
+	if (t_was_cancelled())
+		exit;
+
+	if (t_check_status("408")) {
+		xlog("L_WARN", "[proxy] dialer $du timed out on $ci; trying the next\n");
+		ds_mark_dst("p");
+		if (ds_next_dst()) {
+			t_on_failure("DIALER_FAILOVER");
+			t_on_reply("REPLY");
+			t_relay();
+		}
+	}
+}

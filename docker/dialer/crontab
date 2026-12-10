@@ -15,7 +15,10 @@
 * * * * * /usr/share/astguiclient/AST_vm_update.pl
 
 ### updater for conference validator
-* * * * * /usr/share/astguiclient/AST_conf_update.pl
+# Disabled: this image runs ConfBridge, where the AST_conf_update_screen.pl screen
+# session (the 'C' in VARactive_keepalives) replaces this script, per VICIdial's
+# extras/ConfBridge/ConfBridge Documentation.txt.
+#* * * * * /usr/share/astguiclient/AST_conf_update.pl
 
 ### flush queue DB table every hour for entries older than 1 hour
 11 * * * * /usr/share/astguiclient/AST_flush_DBqueue.pl -q

@@ -44,9 +44,21 @@ services:
       args:
         - VICI_DB=${VICI_DB:-127.0.0.1}
         - VICI_HOST=${LOCAL_IP}
-        - VICI_EXT_IP=${LOCAL_IP}
     environment:
       - VICI_HOST=${LOCAL_IP}
+      # The address a CARRIER sees, written by the entrypoint into the pjsip
+      # transport as external_media_address/external_signaling_address. Behind
+      # NAT this is the PUBLIC IP -- deliberately not ${LOCAL_IP}, which is the
+      # LAN address and would put a private IP in SDP (one-way audio, with
+      # signalling still looking healthy). Leave unset when this host faces the
+      # carrier directly.
+      - VICI_EXT_IP=${VICI_EXT_IP:-}
+      # SIP signalling port. Defaults to 5060; override when the upstream network
+      # filters it -- residential ISPs commonly drop 5060/udp, which presents as a
+      # trunk whose INVITEs never arrive. Carriers accept an explicit port in the
+      # origination URI, so moving off 5060 is usually sufficient. Remember to
+      # forward the new port instead of 5060.
+      - VICI_SIP_PORT=${VICI_SIP_PORT:-5060}
       # Intentionally empty by default (not :-127.0.0.1): if this were ever set
       # unconditionally, a runtime start without VICI_DB would silently rewrite
       # astguiclient.conf to 127.0.0.1, overriding whatever was baked in at
@@ -95,7 +107,6 @@ services:
       args:
         - VICI_DB=${VICI_DB:-127.0.0.1}
         - VICI_HOST=${LOCAL_IP}
-        - VICI_EXT_IP=${LOCAL_IP}
         - VICI_WEB_HOST=true
     restart: unless-stopped
     # No depends_on: the web role may run on a host with no local database.
